@@ -1,11 +1,29 @@
 import os
+import threading
 from flask import Flask, render_template, request, redirect, url_for
 from db import init_db, add_profile, get_all_profiles, toggle_profile, delete_profile
+from worker import run_worker
 
 app = Flask(__name__)
 init_db()
 
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
+
+# ব্যাকগ্রাউন্ডে ২৪/৭ ওয়ার্কার থ্রেড শুরু করা
+worker_started = False
+worker_lock = threading.Lock()
+
+
+def start_background_worker():
+    global worker_started
+    with worker_lock:
+        if not worker_started:
+            t = threading.Thread(target=run_worker, daemon=True)
+            t.start()
+            worker_started = True
+
+
+start_background_worker()
 
 
 @app.route("/", methods=["GET", "POST"])
@@ -40,5 +58,7 @@ def delete(profile_id):
 
 
 if __name__ == "__main__":
+    start_background_worker()
     port = int(os.getenv("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
+    
