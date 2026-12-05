@@ -16,8 +16,8 @@ app = Flask(__name__)
 
 DB_PATH = "watcher.db"
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "").strip()  # ঐচ্ছিক: শুধু নিজের ID দিলে অন্য কেউ কমান্ড দিতে পারবে না
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123").strip()
+DEFAULT_CHANNEL_ID = os.getenv("DEFAULT_CHANNEL_ID", "-1001646081645").strip()
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "20"))
 
 HEADERS = {
@@ -25,7 +25,7 @@ HEADERS = {
 }
 
 
-# ---------- Database Functions ----------
+# ---------- Database ----------
 def get_conn():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -50,16 +50,26 @@ def init_db():
     conn.close()
 
 
+def detect_platform(url: str) -> str:
+    u = url.lower()
+    if "x.com" in u or "twitter.com" in u:
+        return "x"
+    if "binance.com" in u and "square" in u:
+        return "binance_square"
+    return "link"
+
+
 def add_profile(platform: str, profile_url: str, chat_id: str):
     conn = get_conn()
     cur = conn.cursor()
     now_iso = datetime.now(timezone.utc).isoformat()
+    plat = (platform or detect_platform(profile_url)).strip().lower()
     cur.execute(
         """
         INSERT OR IGNORE INTO profiles (platform, profile_url, chat_id, created_at)
         VALUES (?, ?, ?, ?)
         """,
-        (platform.strip().lower(), profile_url.strip(), chat_id.strip(), now_iso),
+        (plat, profile_url.strip(), chat_id.strip(), now_iso),
     )
     conn.commit()
     conn.close()
@@ -86,10 +96,7 @@ def get_active_profiles():
 def update_last_post(profile_id: int, post_id: str):
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute(
-        "UPDATE profiles SET last_post_id = ? WHERE id = ?",
-        (post_id, profile_id),
-    )
+    cur.execute("UPDATE profiles SET last_post_id = ? WHERE id = ?", (post_id, profile_id))
     conn.commit()
     conn.close()
 
@@ -113,11 +120,10 @@ def delete_profile(profile_id: int):
     conn.close()
 
 
-# ---------- Telegram Helper Functions ----------
-def send_telegram_message(chat_id: str, text: str, disable_preview: bool = False):
-    if not BOT_TOKEN or not chat_id or not text:
-        print("BOT_TOKEN, chat_id বা text অনুপস্থিত!")
-        return False
+# ---------- Telegram API ----------
+def send_tg_raw(chat_id: str, text: str, disable_preview: bool = False):
+    if not BOT_TOKEN:
+        return False, "BOT_TOKEN সেট করা নেই"
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
@@ -127,18 +133,26 @@ def send_telegram_message(chat_id: str, text: str, disable_preview: bool = False
     }
     try:
         r = requests.post(url, json=payload, timeout=15)
-        if not r.ok:
-            print(f"Telegram sendMessage error ({chat_id}): {r.text}")
-            return False
-        return True
+        data = r.json() if r.content else {}
+        if r.ok and data.get("ok"):
+            return True, "OK"
+        desc = data.get("description") or r.text or f"HTTP {r.status_code}"
+        return False, desc
     except Exception as e:
-        print(f"Telegram request failed: {e}")
-        return False
+        return False, str(e)
 
 
-# ---------- Link Extraction & Watcher ----------
+def send_telegram_link(chat_id: str, post_link: str) -> bool:
+    ok, info = send_tg_raw(chat_id, post_link, disable_preview=False)
+    if not ok:
+        print(f"[Telegram Error] chat_id={chat_id} -> {info}")
+    else:
+        print(f"[Telegram Sent] chat_id={chat_id} -> {post_link}")
+    return ok
+
+
+# ---------- Link Extraction ----------
 def extract_from_rss_or_json(text: str, base_url: str):
-    # RSS / Atom XML চেক
     try:
         root = ET.fromstring(text)
         for item in root.iter():
@@ -157,13 +171,12 @@ def extract_from_rss_or_json(text: str, base_url: str):
     except Exception:
         pass
 
-    # JSON চেক (যদি কোনো JSON feed/endpoint হয়)
     try:
         data = json.loads(text)
         raw_str = json.dumps(data)
         urls = re.findall(r"https?://[^\s\"'<>]+", raw_str)
         for u in urls:
-            if "/status/" in u or "/square/post/" in u or "/feed/post/" in u or "/post/" in u:
+            if any(k in u for k in ("/status/", "/square/post/", "/feed/post/", "/post/")):
                 clean_u = u.rstrip("\\").split("?")[0]
                 return clean_u, clean_u
     except Exception:
@@ -173,25 +186,22 @@ def extract_from_rss_or_json(text: str, base_url: str):
 
 
 def extract_post_link(platform: str, profile_url: str, html: str):
-    feed_post_id, feed_post_url = extract_from_rss_or_json(html, profile_url)
-    if feed_post_url:
-        return feed_post_id, feed_post_url
+    feed_id, feed_url = extract_from_rss_or_json(html, profile_url)
+    if feed_url:
+        return feed_id, feed_url
 
     soup = BeautifulSoup(html, "html.parser")
     candidates = []
 
     for a in soup.find_all("a", href=True):
         href = urljoin(profile_url, a["href"].strip())
-
         if platform == "x":
             if re.search(r"https?://(x|twitter)\.com/[^/]+/status/\d+", href):
                 clean_link = re.sub(r"https?://twitter\.com", "https://x.com", href.split("?")[0])
                 candidates.append(clean_link)
-
         elif platform == "binance_square":
             if "binance.com" in href and ("/square/post/" in href or "/feed/post/" in href):
                 candidates.append(href.split("?")[0])
-
         else:
             if href != profile_url and href.startswith("http"):
                 candidates.append(href.split("?")[0])
@@ -221,24 +231,20 @@ def fetch_latest_post_link(platform: str, profile_url: str):
 
         post_id, post_url = extract_post_link(platform, profile_url, res.text)
         if not post_url:
-            print(f"[Watcher] No post link found in HTML for {profile_url}")
+            print(f"[Watcher] No link extracted from {profile_url}")
             return None
 
-        return {
-            "post_id": post_id or post_url,
-            "post_url": post_url,
-        }
+        return {"post_id": post_id or post_url, "post_url": post_url}
     except Exception as e:
-        print(f"[Watcher] Error checking {profile_url}: {e}")
+        print(f"[Watcher] Fetch error for {profile_url}: {e}")
         return None
 
 
 def background_watcher_loop():
-    print("[Watcher] 24/7 Link Watcher thread started.")
+    print("[Watcher] Started.")
     while True:
         try:
-            profiles = get_active_profiles()
-            for prof in profiles:
+            for prof in get_active_profiles():
                 latest = fetch_latest_post_link(prof["platform"], prof["profile_url"])
                 if not latest:
                     continue
@@ -253,27 +259,16 @@ def background_watcher_loop():
                     continue
 
                 if new_id != prev_id:
-                    update_last_post(prof["id"], new_id)
-                    sent = send_telegram_message(prof["chat_id"], post_url, disable_preview=False)
-                    print(f"[Watcher] New post sent={sent} to {prof['chat_id']}: {post_url}")
+                    if send_telegram_link(prof["chat_id"], post_url):
+                        update_last_post(prof["id"], new_id)
         except Exception as e:
             print(f"[Watcher] Loop error: {e}")
 
         time.sleep(CHECK_INTERVAL)
 
 
-# ---------- Telegram Bot Command Poller (বট থেকেই লিংক যোগ/ম্যানেজ করা) ----------
-def is_authorized_sender(chat_id: str) -> bool:
-    if not ADMIN_CHAT_ID:
-        return True
-    return str(chat_id).strip() == str(ADMIN_CHAT_ID).strip()
-
-
+# ---------- Bot Commands ----------
 def handle_bot_command(chat_id: str, text: str):
-    if not is_authorized_sender(chat_id):
-        send_telegram_message(chat_id, "আপনি এই বটের কমান্ড ব্যবহারের অনুমতিপ্রাপ্ত নন।")
-        return
-
     parts = text.strip().split()
     if not parts:
         return
@@ -281,97 +276,73 @@ def handle_bot_command(chat_id: str, text: str):
     cmd = parts[0].lower().split("@")[0]
 
     if cmd in ("/start", "/help"):
-        help_text = (
-            "🤖 Profile Watcher Bot Commands:\n\n"
-            "1️⃣ লিংক যোগ করতে:\n"
-            "/add <platform> <profile_url> <target_channel_id>\n"
-            "উদাহরণ:\n"
-            "/add x https://x.com/Abdullha647 -1001646081645\n"
-            "/add binance_square https://www.binance.com/en/square/profile/user -1001646081645\n\n"
-            "2️⃣ তালিকা দেখতে:\n"
+        msg = (
+            "কমান্ড তালিকা:\n\n"
+            "1) লিংক যোগ:\n"
+            "/add <url> [channel_id]\n"
+            "উদাহরণ: /add https://example.com/feed.xml -1001646081645\n\n"
+            "2) চ্যানেলে টেস্ট লিংক পাঠানো:\n"
+            "/test [channel_id]\n\n"
+            "3) তালিকা দেখা:\n"
             "/list\n\n"
-            "3️⃣ Pause/Resume করতে:\n"
-            "/toggle <id>\n\n"
-            "4️⃣ ডিলিট করতে:\n"
+            "4) Toggle / Delete:\n"
+            "/toggle <id>\n"
             "/del <id>"
         )
-        send_telegram_message(chat_id, help_text)
+        send_tg_raw(chat_id, msg, disable_preview=True)
 
     elif cmd == "/add":
-        if len(parts) < 4:
-            send_telegram_message(
-                chat_id,
-                "সঠিক নিয়ম:\n/add <platform> <profile_url> <target_channel_id>\n\n"
-                "উদাহরণ:\n/add x https://x.com/Abdullha647 -1001646081645",
-            )
+        if len(parts) < 2:
+            send_tg_raw(chat_id, "লিখুন: /add <url> [channel_id]", disable_preview=True)
             return
-
-        platform = parts[1].lower()
-        profile_url = parts[2].strip()
-        target_chat = parts[3].strip()
-
-        if not profile_url.startswith(("http://", "https://")):
-            send_telegram_message(chat_id, "Profile URL অবশ্যই http:// বা https:// দিয়ে শুরু হতে হবে।")
+        url = parts[1].strip()
+        target_ch = parts[2].strip() if len(parts) >= 3 else DEFAULT_CHANNEL_ID
+        if not url.startswith(("http://", "https://")):
+            send_tg_raw(chat_id, "সঠিক http/https লিংক দিন।", disable_preview=True)
             return
+        add_profile(detect_platform(url), url, target_ch)
+        send_tg_raw(chat_id, f"সেভ হয়েছে:\nURL: {url}\nChannel: {target_ch}", disable_preview=True)
 
-        add_profile(platform, profile_url, target_chat)
-        send_telegram_message(
-            chat_id,
-            f"✅ প্রোফাইল সেভ হয়েছে!\n"
-            f"Platform: {platform}\n"
-            f"Profile: {profile_url}\n"
-            f"Channel: {target_chat}",
-        )
+    elif cmd == "/test":
+        target_ch = parts[1].strip() if len(parts) >= 2 else DEFAULT_CHANNEL_ID
+        ok, info = send_tg_raw(target_ch, "https://example.com", disable_preview=False)
+        send_tg_raw(chat_id, f"Test -> {target_ch}\nSuccess: {ok}\nResponse: {info}", disable_preview=True)
 
     elif cmd == "/list":
         rows = get_all_profiles()
         if not rows:
-            send_telegram_message(chat_id, "এখনো কোনো প্রোফাইল লিংক যুক্ত করা হয়নি।")
+            send_tg_raw(chat_id, "কোনো প্রোফাইল নেই।", disable_preview=True)
             return
-
-        lines = ["📋 Saved Profiles:\n"]
+        lines = []
         for r in rows[:20]:
-            status = "Active" if r["is_active"] else "Paused"
-            lines.append(
-                f"ID: {r['id']} | {r['platform']} | {status}\n"
-                f"URL: {r['profile_url']}\n"
-                f"Channel: {r['chat_id']}"
-            )
-        send_telegram_message(chat_id, "\n\n".join(lines))
+            st = "Active" if r["is_active"] else "Paused"
+            lines.append(f"#{r['id']} [{st}] -> {r['chat_id']}\n{r['profile_url']}")
+        send_tg_raw(chat_id, "\n\n".join(lines), disable_preview=True)
 
-    elif cmd == "/toggle":
-        if len(parts) < 2 or not parts[1].isdigit():
-            send_telegram_message(chat_id, "ব্যবহার: /toggle <id>")
-            return
-        pid = int(parts[1])
-        toggle_profile(pid)
-        send_telegram_message(chat_id, f"🔄 ID #{pid} এর স্ট্যাটাস আপডেট করা হয়েছে।")
+    elif cmd == "/toggle" and len(parts) >= 2 and parts[1].isdigit():
+        toggle_profile(int(parts[1]))
+        send_tg_raw(chat_id, f"#{parts[1]} আপডেট হয়েছে।", disable_preview=True)
 
-    elif cmd == "/del":
-        if len(parts) < 2 or not parts[1].isdigit():
-            send_telegram_message(chat_id, "ব্যবহার: /del <id>")
-            return
-        pid = int(parts[1])
-        delete_profile(pid)
-        send_telegram_message(chat_id, f"🗑️ ID #{pid} ডিলিট করা হয়েছে।")
+    elif cmd == "/del" and len(parts) >= 2 and parts[1].isdigit():
+        delete_profile(int(parts[1]))
+        send_tg_raw(chat_id, f"#{parts[1]} ডিলিট হয়েছে।", disable_preview=True)
 
 
 def telegram_bot_poller_loop():
     if not BOT_TOKEN:
-        print("[BotPoller] BOT_TOKEN সেট করা নেই, তাই Telegram কমান্ড লিসেনার চালু হয়নি।")
+        print("[BotPoller] BOT_TOKEN missing.")
         return
 
-    print("[BotPoller] Telegram command listener started.")
+    print("[BotPoller] Started.")
     offset = None
-    base_url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
 
     while True:
         try:
             params = {"timeout": 25}
             if offset is not None:
                 params["offset"] = offset
-
-            r = requests.get(base_url, params=params, timeout=35)
+            r = requests.get(url, params=params, timeout=35)
             if r.ok:
                 data = r.json()
                 if data.get("ok"):
@@ -389,44 +360,40 @@ def telegram_bot_poller_loop():
             time.sleep(5)
 
 
-# ---------- Start DB & Background Threads ----------
+# ---------- Start Services ----------
 init_db()
-threads_started = False
-threads_lock = threading.Lock()
+_started = False
+_lock = threading.Lock()
 
 
-def start_background_services():
-    global threads_started
-    with threads_lock:
-        if not threads_started:
-            t1 = threading.Thread(target=background_watcher_loop, daemon=True)
-            t2 = threading.Thread(target=telegram_bot_poller_loop, daemon=True)
-            t1.start()
-            t2.start()
-            threads_started = True
+def start_services():
+    global _started
+    with _lock:
+        if not _started:
+            threading.Thread(target=background_watcher_loop, daemon=True).start()
+            threading.Thread(target=telegram_bot_poller_loop, daemon=True).start()
+            _started = True
 
 
-start_background_services()
+start_services()
 
 
-# ---------- Web Admin Routes ----------
+# ---------- Web Routes ----------
 @app.route("/", methods=["GET", "POST"])
 def admin():
     error = None
     if request.method == "POST":
-        password = request.form.get("password", "")
-        if password != ADMIN_PASSWORD:
-            error = "ভুল Admin Password!"
+        if request.form.get("password", "") != ADMIN_PASSWORD:
+            error = "ভুল পাসওয়ার্ড!"
         else:
-            platform = request.form.get("platform", "other")
-            profile_url = request.form.get("profile_url", "")
-            chat_id = request.form.get("chat_id", "")
+            platform = request.form.get("platform", "")
+            profile_url = request.form.get("profile_url", "").strip()
+            chat_id = (request.form.get("chat_id", "") or DEFAULT_CHANNEL_ID).strip()
             if profile_url and chat_id:
                 add_profile(platform, profile_url, chat_id)
                 return redirect(url_for("admin"))
 
-    profiles = get_all_profiles()
-    return render_template("admin.html", profiles=profiles, error=error)
+    return render_template("admin.html", profiles=get_all_profiles(), error=error)
 
 
 @app.route("/toggle/<int:profile_id>", methods=["POST"])
@@ -442,7 +409,7 @@ def delete(profile_id):
 
 
 if __name__ == "__main__":
-    start_background_services()
+    start_services()
     port = int(os.getenv("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
     
