@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Profile Watcher Admin</title>
+  <style>
+    body {
+      background: #0b0b0f;
+      color: #f3f4f6;
+      font-family: Arial, sans-serif;
+      margin: 0;
+      padding: 24px;
+    }
+    .box {
+      max-width: 900px;
+      margin: auto;
+      background: #13131a;
+      border: 1px solid #262636;
+      border-radius: 12px;
+      padding: 20px;
+    }
+    input, select, button {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid #2e2e42;
+      background: #0b0b0f;
+      color: #fff;
+      margin: 6px 0;
+    }
+    button {
+      background: #7c3aed;
+      border: none;
+      cursor: pointer;
+      font-weight: bold;
+    }
+    button.danger { background: #dc2626; }
+    button.muted { background: #374151; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 20px;
+      font-size: 14px;
+    }
+    th, td {
+      padding: 10px;
+      border-bottom: 1px solid #232333;
+      text-align: left;
+      word-break: break-all;
+    }
+    .err { color: #f87171; margin-bottom: 10px; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h2>Profile Watcher Admin Panel</h2>
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
+
+    <form method="POST">
+      <select name="platform">
+        <option value="x">X (Twitter)</option>
+        <option value="binance_square">Binance Square</option>
+        <option value="other">Other Profile</option>
+      </select>
+      <input type="url" name="profile_url" placeholder="Profile URL (e.g. https://x.com/username)" required style="width: 100%;" />
+      <input type="text" name="chat_id" placeholder="Telegram Chat/Channel ID (e.g. -1001234567890)" required style="width: 100%;" />
+      <input type="password" name="password" placeholder="Admin Password" required style="width: 100%;" />
+      <button type="submit">Save & Watch</button>
+    </form>
+
+    <table>
+      <thead>
+        <tr>
+          <th>Platform</th>
+          <th>Profile Link</th>
+          <th>Telegram Chat</th>
+          <th>Last Post</th>
+          <th>Status</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in profiles %}
+        <tr>
+          <td>{{ p.platform }}</td>
+          <td><a href="{{ p.profile_url }}" target="_blank" style="color:#a78bfa;">{{ p.profile_url }}</a></td>
+          <td>{{ p.chat_id }}</td>
+          <td>{{ p.last_post_id or "Not checked yet" }}</td>
+          <td>{{ "Active" if p.is_active else "Paused" }}</td>
+          <td>
+            <form method="POST" action="/toggle/{{ p.id }}" style="display:inline;">
+              <button type="submit" class="muted">{{ "Pause" if p.is_active else "Resume" }}</button>
+            </form>
+            <form method="POST" action="/delete/{{ p.id }}" style="display:inline;">
+              <button type="submit" class="danger">Delete</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</body>
+</html>
